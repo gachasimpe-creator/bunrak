@@ -1,0 +1,981 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { Sun, Moon, TreePine, Zap, Home, Info, Mail, Palette, Play, Lock, User, LogIn, LogOut, CheckCircle, AlertTriangle, MessageSquare, ClipboardList } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, onSnapshot, collection, query, orderBy, addDoc, serverTimestamp } from 'firebase/firestore';
+
+// --- 0. GLOBAL FIREBASE SETUP (MANDATORY) ---
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Utility function to convert YouTube watch URL to embed URL format
+const convertToEmbedUrl = (url) => {
+  if (!url) return '';
+  // Enhanced regex to reliably capture the 11-character video ID from
+  // watch?v=, embed/, youtu.be/, and shorts/ formats.
+  const match = url.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:watch|embed|v|shorts)(?:\/|\?v=|\?embed=))|youtu\.be\/)([^"&?\/\s]{11})/);
+  
+  if (match && match[1]) {
+    // match[1] is the 11-character video ID
+    return `https://www.youtube.com/embed/${match[1]}?autoplay=0&rel=0`;
+  }
+  return '';
+};
+
+// --- 1. THEME CONFIGURATION AND DATA ---
+const themes = {
+  'Spring Garden': {
+    name: 'Spring Garden',
+    colors: {
+      primary: 'text-rose-500', 
+      secondary: 'bg-emerald-500',
+      text: 'text-gray-800',
+      gradient: 'bg-gradient-to-br from-teal-50 to-emerald-100',
+      card: 'bg-white/70 backdrop-blur-md shadow-xl ring-4 ring-emerald-300/60',
+      glow: 'shadow-rose-400',
+    },
+    animation: 'petal-float',
+    icon: TreePine,
+  },
+  'Summer Splash': {
+    name: 'Summer Splash',
+    colors: {
+      primary: 'text-yellow-500',
+      secondary: 'bg-orange-500',
+      text: 'text-gray-900',
+      gradient: 'bg-gradient-to-br from-blue-200 to-yellow-100',
+      card: 'bg-yellow-50/70 backdrop-blur-md shadow-xl ring-4 ring-blue-200/50',
+      glow: 'shadow-yellow-400',
+    },
+    animation: 'sun-glint',
+    icon: Sun,
+  },
+  'Night Neon': {
+    name: 'Night Neon',
+    colors: {
+      primary: 'text-fuchsia-400',
+      secondary: 'bg-cyan-400',
+      text: 'text-gray-100',
+      gradient: 'bg-gradient-to-br from-gray-900 to-purple-900',
+      card: 'bg-gray-800/70 backdrop-blur-md shadow-2xl shadow-fuchsia-900/50 ring-2 ring-fuchsia-400/50',
+      glow: 'shadow-fuchsia-400',
+    },
+    animation: 'neon-pulse',
+    icon: Moon,
+  },
+  'Cyber Street': {
+    name: 'Cyber Street',
+    colors: {
+      primary: 'text-red-500',
+      secondary: 'bg-blue-500',
+      text: 'text-gray-50',
+      gradient: 'bg-gradient-to-br from-black to-gray-800',
+      card: 'bg-gray-900/80 backdrop-blur-sm shadow-2xl shadow-red-700/50 ring-2 ring-blue-500/50',
+      glow: 'shadow-blue-500',
+    },
+    animation: 'cyber-energy',
+    icon: Zap,
+  },
+};
+
+const defaultThemeName = 'Spring Garden';
+
+// --- 2. COMMON COMPONENTS ---
+
+// Custom styled button with hover effects
+const StyledButton = ({ children, theme, onClick, Icon, className = '', disabled = false, type = 'button' }) => {
+  const { colors, glow } = theme;
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      type={type}
+      className={`
+        ${colors.secondary} ${colors.text} font-bold py-2 px-4 rounded-full transition-all duration-300 transform
+        hover:scale-[1.02] active:scale-[0.98] focus:outline-none focus:ring-4 focus:ring-opacity-50
+        shadow-lg hover:${glow}/70 disabled:opacity-50 disabled:cursor-not-allowed
+        ${className}
+      `}
+      style={{ boxShadow: `0 4px 15px -3px var(--tw-shadow-color)` }}
+    >
+      <span className="flex items-center justify-center space-x-2">
+        {Icon && <Icon size={20} />}
+        <span>{children}</span>
+      </span>
+    </button>
+  );
+};
+
+// Floating elements component
+const FloatingElement = ({ theme }) => {
+  const { animation } = theme;
+  
+  const elements = Array(15).fill(0).map((_, i) => (
+    <div
+      key={i}
+      className={`absolute opacity-70 ${
+        theme.name === 'Night Neon' 
+        ? 'w-1 h-1 bg-cyan-300 rounded-full' 
+        : theme.name === 'Cyber Street' 
+        ? 'w-0.5 h-10 bg-red-400' 
+        : 'w-2 h-2 bg-pink-300 rounded-full'
+      } pointer-events-none`}
+      style={{
+        animation: `${animation} ${Math.random() * 10 + 15}s linear infinite`,
+        left: `${Math.random() * 100}vw`,
+        top: `${Math.random() * 100}vh`,
+        animationDelay: `${Math.random() * 10}s`,
+      }}
+    />
+  ));
+
+  return <div className="fixed inset-0 overflow-hidden z-0">{elements}</div>;
+};
+
+// --- 3. STAFF PANEL AND LOGIN MODAL COMPONENT ---
+
+const StaffPanelModal = ({ theme, isStaffPageOpen, closeStaffPage, isAuthenticated, db, currentVideoUrl, feedback }) => {
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [newVideoUrl, setNewVideoUrl] = useState(currentVideoUrl);
+  const [statusMessage, setStatusMessage] = useState({ message: '', type: '' });
+  const [isSaving, setIsSaving] = useState(false);
+  const [activeTab, setActiveTab] = useState('video'); // New state for tabs
+
+  // NOTE: In a real application, replace this with secure server-side authentication
+  // *** CREDENTIALS UPDATED HERE - REMAIN INTERNAL ***
+  const STAFF_USERNAME = 'bunrak'; 
+  const STAFF_PASSWORD = 'migkill19042561'; 
+
+  useEffect(() => {
+    setNewVideoUrl(currentVideoUrl);
+  }, [currentVideoUrl]);
+
+  // Handle Login
+  const handleLogin = (e) => {
+    e.preventDefault();
+    setLoginError('');
+    if (username === STAFF_USERNAME && password === STAFF_PASSWORD) {
+      setIsLoggedIn(true);
+    } else {
+      setLoginError('ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง');
+    }
+  };
+
+  // Handle Save Video Link to Firestore
+  const handleSaveVideoLink = async () => {
+    if (!isAuthenticated || !db) {
+      setStatusMessage({ message: 'ข้อผิดพลาด: ไม่สามารถเชื่อมต่อฐานข้อมูลได้', type: 'error' });
+      return;
+    }
+
+    // ใช้ฟังก์ชัน convertToEmbedUrl ที่ถูกปรับปรุงแล้ว
+    const embedUrl = convertToEmbedUrl(newVideoUrl);
+
+    if (!embedUrl) {
+      // ข้อความแสดงข้อผิดพลาดเมื่อลิงก์ไม่ถูกต้อง
+      setStatusMessage({ message: 'กรุณาใส่ลิงก์ YouTube ที่ถูกต้อง (รองรับลิงก์ Share, Watch, youtu.be, และ Shorts)', type: 'error' });
+      return;
+    }
+    
+    setIsSaving(true);
+    setStatusMessage({ message: 'กำลังบันทึก...', type: 'info' });
+
+    try {
+      // *** FIREBASE PERSISTENCE CONFIRMATION ***
+      // บันทึก URL วิดีโอหลักลงใน Firestore เพื่อให้วิดีโอคงอยู่ถาวรจนกว่าจะมีการเปลี่ยน
+      const videoDocRef = doc(db, `artifacts/${appId}/public/data/video_settings`, 'main_video');
+      await setDoc(videoDocRef, { 
+        url: newVideoUrl, 
+        embedUrl: embedUrl, 
+        updatedAt: new Date().toISOString() 
+      });
+
+      setStatusMessage({ message: 'บันทึกลิงก์วิดีโอสำเร็จ!', type: 'success' });
+    } catch (error) {
+      console.error("Error saving video link: ", error);
+      setStatusMessage({ message: `เกิดข้อผิดพลาดในการบันทึก: ${error.message}` });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Utility to format timestamp for display
+  const formatTimestamp = (timestamp) => {
+    if (!timestamp) return 'ไม่ทราบเวลา';
+    if (timestamp.toDate) {
+      return timestamp.toDate().toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' });
+    }
+    // Fallback for ISO string
+    try {
+        return new Date(timestamp).toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' });
+    } catch (e) {
+        return timestamp.slice(0, 10);
+    }
+  };
+
+  // Modal Background and Overlay
+  if (!isStaffPageOpen) return null;
+
+  // Tab Style
+  const tabClass = (tabName) => `
+    px-4 py-2 font-semibold rounded-t-lg transition-colors duration-200
+    ${activeTab === tabName ? 
+      `${theme.colors.secondary.replace('bg-', 'bg-')} text-white shadow-lg` : 
+      `bg-gray-200/50 ${theme.colors.text.replace('text-', 'text-')} hover:bg-gray-300/70`
+    }
+  `;
+  
+  const renderFeedbackList = () => {
+      // Sort feedback by timestamp (newest first)
+      const sortedFeedback = [...feedback].sort((a, b) => {
+          // Handle Firestore Timestamp object or ISO string
+          const timeA = a.timestamp?.toDate ? a.timestamp.toDate() : new Date(a.timestamp);
+          const timeB = b.timestamp?.toDate ? b.timestamp.toDate() : new Date(b.timestamp);
+          return timeB - timeA;
+      });
+
+      if (sortedFeedback.length === 0) {
+          return <p className="text-center py-8 opacity-70">ไม่มีข้อความตอบรับในขณะนี้</p>;
+      }
+
+      return (
+          <div className="space-y-4 max-h-96 overflow-y-auto p-2">
+              {sortedFeedback.map((item, index) => (
+                  <div key={index} className={`p-4 rounded-xl shadow-md ${
+                      item.type === 'request' 
+                      ? 'bg-blue-50/70 ring-2 ring-blue-300' 
+                      : 'bg-green-50/70 ring-2 ring-green-300'
+                  }`}>
+                      <div className="flex justify-between items-start mb-2">
+                          <span className={`font-bold text-sm px-2 py-0.5 rounded-full ${
+                              item.type === 'request' 
+                              ? 'bg-blue-500 text-white' 
+                              : 'bg-green-500 text-white'
+                          }`}>
+                              {item.type === 'request' ? 'คำขอหัวข้อ' : 'ความคิดเห็น'}
+                          </span>
+                          <span className="text-xs opacity-70">
+                              {formatTimestamp(item.timestamp)}
+                          </span>
+                      </div>
+                      <p className="whitespace-pre-wrap text-sm">{item.content}</p>
+                      <p className="text-xs mt-2 opacity-50 truncate">
+                        ผู้ใช้: {item.userId}
+                      </p>
+                  </div>
+              ))}
+          </div>
+      );
+  };
+
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+      <div className={`w-full max-w-2xl p-8 rounded-3xl ${theme.colors.card} shadow-2xl ${theme.colors.text}`}>
+        <h2 className={`text-3xl font-bold mb-6 text-center ${theme.colors.primary}`}>
+          {isLoggedIn ? 'แผงควบคุมพนักงาน' : 'เข้าสู่ระบบพนักงาน'}
+        </h2>
+
+        {/* Display Status Message */}
+        {statusMessage.message && (
+          <div className={`p-3 rounded-lg mb-4 text-sm flex items-center ${
+            statusMessage.type === 'success' ? 'bg-green-100 text-green-700' :
+            statusMessage.type === 'error' ? 'bg-red-100 text-red-700' :
+            'bg-blue-100 text-blue-700'
+          }`}>
+            {statusMessage.type === 'success' && <CheckCircle size={18} className="mr-2 min-w-4" />}
+            {statusMessage.type === 'error' && <AlertTriangle size={18} className="mr-2 min-w-4" />}
+            {statusMessage.message}
+          </div>
+        )}
+
+        {!isLoggedIn ? (
+          /* --- LOGIN FORM --- */
+          <form onSubmit={handleLogin}>
+            <div className="mb-4">
+              <label className="block text-sm font-medium mb-2">ชื่อผู้ใช้</label>
+              <div className={`flex items-center p-3 rounded-xl border ${theme.name.includes('Night') || theme.name.includes('Cyber') ? 'bg-gray-700/50' : 'bg-white/90'}`}>
+                <User size={20} className="mr-3 opacity-60" />
+                <input
+                  type="text"
+                  className="w-full bg-transparent outline-none border-none focus:ring-0"
+                  value={username}
+                  onChange={(e) => { setUsername(e.target.value); setLoginError(''); }}
+                  required
+                />
+              </div>
+            </div>
+            <div className="mb-6">
+              <label className="block text-sm font-medium mb-2">รหัสผ่าน</label>
+              <div className={`flex items-center p-3 rounded-xl border ${theme.name.includes('Night') || theme.name.includes('Cyber') ? 'bg-gray-700/50' : 'bg-white/90'}`}>
+                <Lock size={20} className="mr-3 opacity-60" />
+                <input
+                  type="password"
+                  className="w-full bg-transparent outline-none border-none focus:ring-0"
+                  value={password}
+                  onChange={(e) => { setPassword(e.target.value); setLoginError(''); }}
+                  required
+                />
+              </div>
+              {loginError && <p className="text-red-500 text-sm mt-2">{loginError}</p>}
+            </div>
+
+            <StyledButton theme={theme} Icon={LogIn} className="w-full" type="submit">
+              เข้าสู่ระบบ
+            </StyledButton>
+          </form>
+        ) : (
+          /* --- STAFF CONTROL PANEL --- */
+          <div>
+            {/* Tab Navigation */}
+            <div className="flex border-b border-gray-300/50 mb-6">
+              <button className={tabClass('video')} onClick={() => setActiveTab('video')}>
+                <Play size={18} className="inline mr-2" />
+                จัดการวิดีโอหลัก
+              </button>
+              <button className={tabClass('feedback')} onClick={() => setActiveTab('feedback')}>
+                <MessageSquare size={18} className="inline mr-2" />
+                ดูข้อความตอบรับ ({feedback.length})
+              </button>
+            </div>
+            
+            {/* Tab Content: Video Management */}
+            {activeTab === 'video' && (
+              <div>
+                <div className="mb-6">
+                  <label className="block text-sm font-medium mb-2">ลิงก์วิดีโอ YouTube ใหม่</label>
+                  <textarea
+                    className={`wind-focus-effect w-full p-3 rounded-xl border-none outline-none focus:ring-0 resize-none h-24 text-base ${theme.name.includes('Night') || theme.name.includes('Cyber') ? 'bg-gray-700/50 text-white' : 'bg-white/70'}`}
+                    placeholder="วางลิงก์ YouTube ที่นี่ (เช่น https://www.youtube.com/watch?v=xxxxxxxx หรือ https://youtu.be/xxxxxxxx)"
+                    value={newVideoUrl}
+                    onChange={(e) => setNewVideoUrl(e.target.value)}
+                    dir="ltr"
+                  ></textarea>
+                </div>
+
+                <StyledButton 
+                  theme={theme} 
+                  Icon={isSaving ? Zap : CheckCircle} 
+                  className="w-full mb-3" 
+                  onClick={handleSaveVideoLink}
+                  disabled={isSaving}
+                >
+                  {isSaving ? 'กำลังบันทึก...' : 'บันทึกวิดีโอหลัก'}
+                </StyledButton>
+              </div>
+            )}
+            
+            {/* Tab Content: Feedback Viewer */}
+            {activeTab === 'feedback' && (
+              <div>
+                <h3 className={`text-xl font-bold mb-4 ${theme.colors.primary}`}>ข้อความตอบรับล่าสุด</h3>
+                {renderFeedbackList()}
+              </div>
+            )}
+
+            <div className="mt-6 pt-4 border-t border-gray-300/50">
+                <StyledButton 
+                theme={theme} 
+                Icon={LogOut} 
+                className="w-full bg-red-500 hover:bg-red-600" 
+                onClick={() => setIsLoggedIn(false)}
+                >
+                ออกจากระบบ
+                </StyledButton>
+            </div>
+          </div>
+        )}
+
+        {/* Close Button */}
+        <button
+          onClick={closeStaffPage}
+          className={`absolute top-4 right-4 text-3xl font-light ${theme.colors.primary} hover:opacity-80 transition`}
+        >
+          &times;
+        </button>
+      </div>
+    </div>
+  );
+};
+
+// --- 4. NEW PAGE COMPONENTS ---
+
+const AboutPage = ({ theme }) => (
+  <div className={`p-8 md:p-12 rounded-3xl ${theme.colors.card} shadow-2xl`}>
+    <h2 className={`text-4xl font-bold mb-6 ${theme.colors.primary} border-b pb-3 border-opacity-30`}>
+      <Info size={32} className="inline mr-3" />
+      เกี่ยวกับผู้จัดทำเว็บไซต์
+    </h2>
+    <div className="space-y-4 text-lg">
+      <p>
+        เว็บไซต์เพื่อการศึกษาแห่งนี้จัดทำขึ้นโดย: 
+        <span className="font-extrabold text-xl block mt-2">
+          นายบุญรักษ์ เอมเสียงเพราะ
+        </span>
+      </p>
+      <div className={`p-4 rounded-xl border-l-4 ${theme.colors.secondary.replace('bg-', 'border-')}`}>
+        <p className="font-semibold mb-2">ช่องทางติดต่อสำหรับการปรับปรุงเว็บไซต์:</p>
+        <p className="flex items-center space-x-2">
+          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={`text-fuchsia-500 w-6 h-6`}>
+            <rect x="2" y="2" width="20" height="20" rx="5" ry="5"></rect>
+            <path d="M16 3h1.5a2.5 2.5 0 0 1 2.5 2.5V7"></path>
+            <path d="M3 16v1.5a2.5 2.5 0 0 0 2.5 2.5H7"></path>
+            <path d="M16 21h1.5a2.5 2.5 0 0 0 2.5-2.5V17"></path>
+            <path d="M3 8v1.5a2.5 2.5 0 0 1 2.5-2.5H7"></path>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+          <a href="https://www.instagram.com/migderphuen" target="_blank" rel="noopener noreferrer" className={`${theme.colors.primary} hover:underline font-medium`}>
+            Instagram: @migderphuen
+          </a>
+        </p>
+        <p className="mt-2 text-sm opacity-80">
+          หากมีข้อเสนอแนะหรือต้องการให้ปรับปรุงส่วนใดของเว็บไซต์ กรุณาติดต่อผ่านช่องทาง Instagram นี้ได้เลยครับ
+        </p>
+      </div>
+    </div>
+  </div>
+);
+
+const ContactPage = ({ theme }) => (
+  <div className={`p-8 md:p-12 rounded-3xl ${theme.colors.card} shadow-2xl`}>
+    <h2 className={`text-4xl font-bold mb-6 ${theme.colors.primary} border-b pb-3 border-opacity-30`}>
+      <Mail size={32} className="inline mr-3" />
+      ข้อมูลติดต่อฉัน
+    </h2>
+    <div className="space-y-6 text-lg">
+      <div className="flex items-center space-x-4">
+        <User size={24} className={theme.colors.primary.replace('text-', 'text-')} />
+        <span className="font-semibold">ชื่อ:</span>
+        <span>นายบุญรักษ์ เอมเสียงเพราะ</span>
+      </div>
+      
+      <div className="flex items-center space-x-4">
+        <Mail size={24} className={theme.colors.primary.replace('text-', 'text-')} />
+        <span className="font-semibold">Gmail:</span>
+        <a href="mailto:gachasimpe@gmail.com" className={`${theme.colors.primary} hover:underline`}>
+          gachasimpe@gmail.com
+        </a>
+      </div>
+      
+      <div className="flex items-center space-x-4">
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={theme.colors.primary.replace('text-', 'text-')}>
+          <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6.04-6.04 19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 17.52 17.52 0 0 0 .54 2.17A2 2 0 0 1 8 8.68L6.43 10.23a10.3 10.3 0 0 0 6.09 6.09L15.32 14a2 2 0 0 1 2.38-.28 17.52 17.52 0 0 0 2.17.54A2 2 0 0 1 22 16.92z"></path>
+        </svg>
+        <span className="font-semibold">โทรศัพท์:</span>
+        <span>083-423-5300</span>
+      </div>
+      
+      <div className="flex items-center space-x-4">
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={`text-fuchsia-500 w-6 h-6`}>
+            <rect x="2" y="2" width="20" height="20" rx="5" ry="5"></rect>
+            <path d="M16 3h1.5a2.5 2.5 0 0 1 2.5 2.5V7"></path>
+            <path d="M3 16v1.5a2.5 2.5 0 0 0 2.5 2.5H7"></path>
+            <path d="M16 21h1.5a2.5 2.5 0 0 0 2.5-2.5V17"></path>
+            <path d="M3 8v1.5a2.5 2.5 0 0 1 2.5-2.5H7"></path>
+            <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        <span className="font-semibold">Instagram:</span>
+        <a href="https://www.instagram.com/migderphuen" target="_blank" rel="noopener noreferrer" className={`${theme.colors.primary} hover:underline`}>
+          @migderphuen
+        </a>
+      </div>
+    </div>
+  </div>
+);
+
+
+// --- 5. HOME PAGE COMPONENT (Extracted content from App for clarity) ---
+const HomePage = ({ theme, currentVideoEmbedUrl, currentVideoUrl, userId, formStatus, isSubmitting, commentInput, setCommentInput, topicRequestInput, setTopicRequestInput, handlePostFeedback }) => {
+    // This component now contains the main content (Video and Feedback forms)
+
+    // Form Status Notification
+    const statusColor = formStatus.type === 'success' ? 'bg-green-500' : formStatus.type === 'error' ? 'bg-red-500' : 'bg-blue-500';
+
+    return (
+        <>
+            <section className="text-center mb-12">
+                <h2 className={`text-5xl md:text-6xl font-black mb-4 ${theme.colors.primary}`}>
+                    Welcome to Math Garden!
+                </h2>
+                <p className={`text-xl font-medium ${theme.name === 'Cyber Street' ? 'text-gray-300' : 'text-gray-600'} animate-[wind-breeze_2s_ease-in-out_infinite_alternate]`}>
+                    เรียนรู้คณิตศาสตร์ในแบบสดใส, สนุก, และมีพลัง!
+                </p>
+            </section>
+
+            {/* Video Card - DYNAMICALLY DISPLAYS VIDEO */}
+            <div className={`p-6 rounded-3xl ${theme.colors.card} mb-12 transform hover:scale-[1.005] transition-transform duration-300`}>
+                <div className="aspect-video relative overflow-hidden rounded-2xl">
+                
+                {currentVideoEmbedUrl ? (
+                    // Display the actual video if the URL is available
+                    <iframe
+                    className="absolute top-0 left-0 w-full h-full"
+                    src={currentVideoEmbedUrl}
+                    frameBorder="0"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    title="คลิปวิดีโอเนื้อหาหลัก"
+                    ></iframe>
+                ) : (
+                    // Display Placeholder if no video link is set
+                    <div className="absolute inset-0 bg-gray-400/50 flex flex-col items-center justify-center p-8">
+                    <Play size={64} className={`${theme.colors.text} opacity-70 mb-4`} />
+                    <p className={`${theme.colors.text} text-2xl font-semibold text-center`}>
+                        [Placeholder Video: เนื้อหาหลัก]
+                    </p>
+                    <p className="text-sm mt-2 opacity-80 text-center">
+                        พนักงานสามารถเพิ่มลิงก์วิดีโอ YouTube ได้โดยการเข้าสู่ระบบ
+                    </p>
+                    </div>
+                )}
+                </div>
+                
+                {/* Custom Video Controls Simulation (Only shown when using placeholder) */}
+                {!currentVideoEmbedUrl && (
+                <div className="flex justify-center mt-4">
+                    <button className={`p-4 rounded-full ${theme.colors.secondary} text-white transition-all duration-300 transform hover:scale-105 ${theme.glow} shadow-xl`}
+                            style={{ animation: theme.name === 'Night Neon' ? 'neon-pulse 1.5s infinite alternate' : 'none' }}>
+                    <Play size={28} fill="white" />
+                    </button>
+                </div>
+                )}
+            </div>
+            
+            {/* Comment & Request Section */}
+            <section className="mt-20">
+                <h3 className={`text-4xl font-bold mb-8 text-center ${theme.colors.primary}`}>
+                    กล่องส่งความคิดเห็นและคำขอหัวข้อ 💌
+                </h3>
+                
+                {/* Form Status Notification */}
+                {formStatus.message && (
+                    <div className={`p-4 rounded-xl mb-6 text-center text-white font-medium shadow-lg transition-all duration-300 ${statusColor}`}>
+                        {formStatus.type === 'success' && <CheckCircle size={20} className="inline mr-2" />}
+                        {formStatus.type === 'error' && <AlertTriangle size={20} className="inline mr-2" />}
+                        {formStatus.message}
+                    </div>
+                )}
+
+                <div className="grid md:grid-cols-2 gap-8">
+                
+                {/* 1. Comment Box (Glassmorphism Form) - NOW SAVES TO FIRESTORE */}
+                <div className={`p-8 rounded-3xl ${theme.colors.card} animated-card-hover`}>
+                    <h4 className="text-2xl font-semibold mb-4">ส่งคำถาม/ความคิดเห็น</h4>
+                    <p className="mb-4 text-sm opacity-80">แชร์ไอเดียหรือข้อสงสัยของคุณได้เลย! (UserID: {userId})</p>
+                    
+                    <textarea
+                    className={`wind-focus-effect w-full p-4 rounded-xl border-none outline-none focus:ring-0 resize-none h-32 text-base ${theme.name.includes('Night') || theme.name.includes('Cyber') ? 'bg-gray-700/50 text-white placeholder-gray-400' : 'bg-white/70 placeholder-gray-500'}`}
+                    placeholder="พิมพ์ความคิดเห็นของคุณที่นี่..."
+                    value={commentInput}
+                    onChange={(e) => setCommentInput(e.target.value)}
+                    disabled={isSubmitting}
+                    ></textarea>
+                    
+                    <StyledButton 
+                        theme={theme} 
+                        Icon={MessageSquare}
+                        className="mt-4 w-full"
+                        onClick={() => handlePostFeedback('comment', commentInput)}
+                        disabled={isSubmitting || commentInput.trim().length < 5}
+                    >
+                    {isSubmitting ? 'กำลังส่ง...' : 'ส่งความคิดเห็น'}
+                    </StyledButton>
+                </div>
+
+                {/* 2. Request Topic Box (Glassmorphism Form) - NOW SAVES TO FIRESTORE */}
+                <div className={`p-8 rounded-3xl ${theme.colors.card} animated-card-hover`}>
+                    <h4 className="text-2xl font-semibold mb-4">อยากให้ฉันสอนเรื่องอะไร?</h4>
+                    <p className="mb-4 text-sm opacity-80">เสนอหัวข้อคณิตศาสตร์ที่คุณต้องการให้ทำคลิปสอนโดยเฉพาะ!</p>
+                    
+                    <input
+                    type="text"
+                    className={`wind-focus-effect w-full p-4 rounded-xl border-none outline-none focus:ring-0 text-base ${theme.name.includes('Night') || theme.name.includes('Cyber') ? 'bg-gray-700/50 text-white placeholder-gray-400' : 'bg-white/70 placeholder-gray-500'}`}
+                    placeholder="ชื่อหัวข้อ (เช่น แคลคูลัส, สถิติ ม.ปลาย)"
+                    value={topicRequestInput}
+                    onChange={(e) => setTopicRequestInput(e.target.value)}
+                    disabled={isSubmitting}
+                    />
+                    
+                    <StyledButton 
+                        theme={theme} 
+                        Icon={ClipboardList}
+                        className="mt-4 w-full"
+                        onClick={() => handlePostFeedback('request', topicRequestInput)}
+                        disabled={isSubmitting || topicRequestInput.trim().length < 5}
+                    >
+                    {isSubmitting ? 'กำลังส่ง...' : 'เสนอหัวข้อ'}
+                    </StyledButton>
+                </div>
+                </div>
+            </section>
+        </>
+    );
+};
+
+
+// --- 6. MAIN APP COMPONENT ---
+
+const App = () => {
+  const [currentThemeName, setCurrentThemeName] = useState(defaultThemeName);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [isStaffPageOpen, setIsStaffPageOpen] = useState(false);
+  const [currentPage, setCurrentPage] = useState('home'); // NEW: State for current page view
+  
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null); 
+  const [currentVideoEmbedUrl, setCurrentVideoEmbedUrl] = useState('');
+  const [currentVideoUrl, setCurrentVideoUrl] = useState('');
+  const [feedback, setFeedback] = useState([]); 
+  
+  // States for user input and status
+  const [commentInput, setCommentInput] = useState('');
+  const [topicRequestInput, setTopicRequestInput] = useState('');
+  const [formStatus, setFormStatus] = useState({ type: null, message: '' }); 
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const theme = themes[currentThemeName];
+
+  // --- 6.1. FIREBASE INITIALIZATION & AUTH ---
+  useEffect(() => {
+    if (Object.keys(firebaseConfig).length === 0) {
+      console.error("Firebase config is missing. Cannot initialize Firestore.");
+      setIsAuthReady(true);
+      return;
+    }
+    
+    try {
+        const app = initializeApp(firebaseConfig);
+        const firestoreDb = getFirestore(app);
+        const firebaseAuth = getAuth(app);
+        
+        setDb(firestoreDb);
+        setAuth(firebaseAuth);
+
+        onAuthStateChanged(firebaseAuth, async (user) => {
+            if (!user) {
+                // Sign in anonymously if no user is authenticated
+                if (initialAuthToken) {
+                    await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                } else {
+                    await signInAnonymously(firebaseAuth);
+                }
+            }
+            // User object will be available after sign-in (anonymous or custom token)
+            const currentUserId = firebaseAuth.currentUser?.uid || crypto.randomUUID();
+            setUserId(currentUserId);
+            setIsAuthReady(true);
+        });
+
+    } catch (e) {
+        console.error("Firebase initialization failed:", e);
+        setIsAuthReady(true);
+    }
+  }, []);
+
+  // --- 6.2. FIREBASE DATA SUBSCRIPTION (READ VIDEO LINK & FEEDBACK) ---
+  useEffect(() => {
+    if (!isAuthReady || !db) return () => {};
+
+    // 1. Video Link Subscription
+    // NOTE: ข้อมูลวิดีโอถูกเก็บไว้ใน Firestore เพื่อให้วิดีโอคงอยู่ถาวร (Persistent) จนกว่าพนักงานจะเปลี่ยน
+    const videoDocRef = doc(db, `artifacts/${appId}/public/data/video_settings`, 'main_video');
+    const unsubscribeVideo = onSnapshot(videoDocRef, (docSnapshot) => {
+        if (docSnapshot.exists()) {
+            const data = docSnapshot.data();
+            const embedUrl = data.embedUrl || convertToEmbedUrl(data.url);
+            setCurrentVideoEmbedUrl(embedUrl);
+            setCurrentVideoUrl(data.url || '');
+        } else {
+            // Set a default/empty state if no configuration exists
+            setCurrentVideoEmbedUrl('');
+            setCurrentVideoUrl('');
+        }
+    }, (error) => {
+        console.error("Error listening to video link data:", error);
+    });
+
+    // 2. Feedback Subscription (Public Data)
+    const feedbackCollectionRef = collection(db, `artifacts/${appId}/public/data/feedback`);
+    // NOTE: Sorting locally to avoid requiring a composite index which often causes runtime errors
+    const unsubscribeFeedback = onSnapshot(feedbackCollectionRef, (snapshot) => {
+        const fetchedFeedback = [];
+        snapshot.forEach(doc => {
+            fetchedFeedback.push({ id: doc.id, ...doc.data() });
+        });
+        // Sort fetched data by timestamp descending (newest first)
+        const sortedFeedback = fetchedFeedback.sort((a, b) => {
+            // Check if timestamp is a Firestore Timestamp object or a standard object/string
+            const timeA = a.timestamp?.toDate ? a.timestamp.toDate() : new Date(a.timestamp);
+            const timeB = b.timestamp?.toDate ? b.timestamp.toDate() : new Date(b.timestamp);
+            return timeB - timeA;
+        });
+        setFeedback(sortedFeedback);
+    }, (error) => {
+        console.error("Error listening to feedback data:", error);
+    });
+
+    // Clean up subscriptions on component unmount
+    return () => {
+        unsubscribeVideo();
+        unsubscribeFeedback();
+    };
+  }, [isAuthReady, db]);
+
+  // --- 6.3. FEEDBACK SUBMISSION LOGIC (Passed to HomePage) ---
+  const handlePostFeedback = useCallback(async (type, content) => {
+    if (!isAuthReady || !db || !userId) {
+        setFormStatus({ type: 'error', message: 'ข้อผิดพลาด: ระบบยังไม่พร้อม กรุณาลองใหม่' });
+        return;
+    }
+    
+    if (content.trim().length < 5) {
+        setFormStatus({ type: 'error', message: type === 'comment' ? 'กรุณาพิมพ์ความคิดเห็นที่ยาวขึ้น' : 'กรุณาพิมพ์หัวข้อที่ยาวขึ้น' });
+        return;
+    }
+
+    setIsSubmitting(true);
+    setFormStatus({ type: 'info', message: 'กำลังส่งข้อมูล...' });
+    
+    try {
+        const feedbackCollectionRef = collection(db, `artifacts/${appId}/public/data/feedback`);
+        await addDoc(feedbackCollectionRef, {
+            type: type, // 'comment' or 'request'
+            content: content.trim(),
+            userId: userId,
+            timestamp: serverTimestamp(),
+        });
+
+        setFormStatus({ type: 'success', message: type === 'comment' ? 'ส่งความคิดเห็นสำเร็จ! ขอบคุณครับ' : 'ส่งคำขอหัวข้อสำเร็จ! ขอบคุณครับ' });
+        
+        // Clear input field on success
+        if (type === 'comment') setCommentInput('');
+        if (type === 'request') setTopicRequestInput('');
+        
+    } catch (error) {
+        console.error(`Error submitting ${type}: `, error);
+        setFormStatus({ type: 'error', message: `เกิดข้อผิดพลาดในการส่ง: ${error.message}` });
+    } finally {
+        setIsSubmitting(false);
+        // Clear status message after a few seconds
+        setTimeout(() => setFormStatus({ type: null, message: '' }), 5000);
+    }
+  }, [isAuthReady, db, userId]);
+
+  // Function to switch theme
+  const handleThemeChange = useCallback((themeName) => {
+    setCurrentThemeName(themeName);
+    setIsMenuOpen(false);
+  }, []);
+  
+  // --- CSS Keyframes for Animations ---
+  const animatedStyles = `
+    /* Global Wind/Floating Effect */
+    @keyframes wind-breeze {
+      0%, 100% { transform: translate(0, 0); }
+      50% { transform: translate(10px, -5px); }
+    }
+    
+    /* Spring Garden (Petals) */
+    @keyframes petal-float {
+      0% { transform: translateY(0) rotate(0deg); opacity: 0.8; }
+      100% { transform: translateY(-100vh) rotate(360deg); opacity: 0; }
+    }
+    
+    /* Summer Splash (Sun Glint) */
+    @keyframes sun-glint {
+      0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.9; }
+      50% { transform: scale(1.5) rotate(180deg); opacity: 0.5; }
+    }
+    
+    /* Night Neon (Pulse Glow) */
+    @keyframes neon-pulse {
+      0%, 100% { box-shadow: 0 0 10px ${theme.name === 'Night Neon' ? '#f472b6' : 'transparent'}, 0 0 20px ${theme.name === 'Night Neon' ? '#f472b6' : 'transparent'}; }
+      50% { box-shadow: 0 0 5px ${theme.name === 'Night Neon' ? '#f472b6' : 'transparent'}, 0 0 15px ${theme.name === 'Night Neon' ? '#f472b6' : 'transparent'}; }
+    }
+    
+    /* Cyber Street (Energy Lines) */
+    @keyframes cyber-energy {
+        0% { transform: translate(0, 0); opacity: 0; }
+        50% { transform: translate(100px, 100px); opacity: 1; }
+        100% { transform: translate(200px, 200px); opacity: 0; }
+    }
+
+    /* Input Focus Wind Effect */
+    .wind-focus-effect:focus {
+      box-shadow: 0 0 0 4px ${theme.name === 'Night Neon' ? '#f472b660' : theme.name === 'Cyber Street' ? '#3b82f660' : theme.name === 'Summer Splash' ? '#f59e0b60' : '#f472b660'};
+      transition: all 0.3s cubic-bezier(0.25, 0.46, 0.45, 0.94); /* Smooth animation */
+    }
+    
+    /* Button Hover Effect (Wind/Vibrancy) */
+    .animated-card-hover:hover {
+        transform: translateY(-5px);
+        transition: transform 0.3s ease-in-out;
+    }
+    .animated-button-style:hover {
+        animation: wind-breeze 0.5s ease-in-out infinite alternate;
+    }
+  `;
+
+  // --- Rendering Page Content ---
+  const renderPageContent = () => {
+    switch (currentPage) {
+        case 'about':
+            return <AboutPage theme={theme} />;
+        case 'contact':
+            return <ContactPage theme={theme} />;
+        case 'home':
+        default:
+            return (
+                <HomePage 
+                    theme={theme}
+                    currentVideoEmbedUrl={currentVideoEmbedUrl}
+                    currentVideoUrl={currentVideoUrl}
+                    userId={userId}
+                    formStatus={formStatus}
+                    isSubmitting={isSubmitting}
+                    commentInput={commentInput}
+                    setCommentInput={setCommentInput}
+                    topicRequestInput={topicRequestInput}
+                    setTopicRequestInput={setTopicRequestInput}
+                    handlePostFeedback={handlePostFeedback}
+                />
+            );
+    }
+  };
+
+
+  return (
+    <div className={`min-h-screen ${theme.colors.gradient} font-sans relative overflow-x-hidden`}>
+      
+      {/* Dynamic CSS Styles */}
+      <style>{animatedStyles}</style>
+      
+      {/* Floating Elements/Background Animation Layer */}
+      <FloatingElement theme={theme} />
+
+      {/* Staff Panel Modal */}
+      <StaffPanelModal 
+        theme={theme} 
+        isStaffPageOpen={isStaffPageOpen} 
+        closeStaffPage={() => setIsStaffPageOpen(false)}
+        isAuthenticated={isAuthReady} 
+        db={db}
+        currentVideoUrl={currentVideoUrl}
+        feedback={feedback} // Pass feedback data to staff panel
+      />
+
+      {/* Main Content Container */}
+      <div className={`relative z-10 ${theme.colors.text}`}>
+        
+        {/* Header - Fixed to the top */}
+        <header className={`fixed w-full top-0 z-40 ${theme.colors.card} shadow-lg py-4 transition-colors duration-500`}>
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex justify-between items-center">
+            {/* Logo - Graffiti Soft Style Simulation */}
+            <h1 className={`text-4xl font-extrabold tracking-tight ${theme.colors.primary} animate-pulse-slow cursor-pointer`}
+                style={{ fontFamily: 'Inter, sans-serif', textShadow: `0 2px 4px ${theme.name === 'Night Neon' ? '#f472b6' : 'rgba(0,0,0,0.1)'}` }}
+                onClick={() => setCurrentPage('home')}
+            >
+              MathWiz 🌿
+            </h1>
+
+            {/* Navigation & Theme Selector */}
+            <nav className="flex items-center space-x-4">
+              {/* Menu Items (Desktop) - NOW USE onClick TO NAVIGATE */}
+              <a 
+                href="#" 
+                onClick={(e) => { e.preventDefault(); setCurrentPage('home'); }}
+                className={`hidden md:flex items-center space-x-1 hover:${theme.colors.primary} transition duration-150 rounded-full px-3 py-1 ${currentPage === 'home' ? theme.colors.primary + ' font-bold' : 'hover:bg-white/20'}`}
+              >
+                <Home size={18} /><span>หน้าแรก</span>
+              </a>
+              <a 
+                href="#" 
+                onClick={(e) => { e.preventDefault(); setCurrentPage('about'); }}
+                className={`hidden md:flex items-center space-x-1 hover:${theme.colors.primary} transition duration-150 rounded-full px-3 py-1 ${currentPage === 'about' ? theme.colors.primary + ' font-bold' : 'hover:bg-white/20'}`}
+              >
+                <Info size={18} /><span>เกี่ยวกับเรา</span>
+              </a>
+              <a 
+                href="#" 
+                onClick={(e) => { e.preventDefault(); setCurrentPage('contact'); }}
+                className={`hidden md:flex items-center space-x-1 hover:${theme.colors.primary} transition duration-150 rounded-full px-3 py-1 ${currentPage === 'contact' ? theme.colors.primary + ' font-bold' : 'hover:bg-white/20'}`}
+              >
+                <Mail size={18} /><span>ติดต่อฉัน</span>
+              </a>
+              
+              {/* === STAFF BUTTON === */}
+              <StyledButton
+                onClick={() => setIsStaffPageOpen(true)}
+                theme={theme}
+                Icon={User}
+                className="animated-button-style bg-orange-500 hover:bg-orange-600 shadow-orange-500/50"
+              >
+                พนักงาน
+              </StyledButton>
+              
+              {/* Theme Selector Toggle */}
+              <div className="relative">
+                <StyledButton
+                  onClick={() => setIsMenuOpen(!isMenuOpen)}
+                  theme={theme}
+                  Icon={Palette}
+                  className="animated-button-style"
+                >
+                  เลือกธีม
+                </StyledButton>
+                
+                {/* Theme Selector Dropdown Menu */}
+                {isMenuOpen && (
+                  <div className={`absolute right-0 mt-2 w-56 p-2 rounded-xl ${theme.colors.card} shadow-xl ring-2 ring-opacity-50`}
+                       style={{ transform: 'translateY(10px)', transition: 'transform 0.3s ease-out' }}>
+                    {Object.keys(themes).map((key) => {
+                      const ThemeIcon = themes[key].icon;
+                      return (
+                        <div
+                          key={key}
+                          onClick={() => handleThemeChange(key)}
+                          className={`flex items-center p-3 rounded-lg cursor-pointer transition duration-150 
+                            ${currentThemeName === key ? theme.colors.primary + ' font-bold' : 'hover:bg-gray-100/50'}
+                            ${key === 'Night Neon' && 'hover:bg-gray-800/50'}
+                          `}
+                        >
+                          <ThemeIcon size={20} className={`mr-3 ${themes[key].colors.primary.replace('text-', 'text-')}`} />
+                          {themes[key].name}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </nav>
+          </div>
+        </header>
+        
+        {/* Header Spacer: Adds necessary top padding to prevent content from being hidden by the fixed header */}
+        <div className="h-20"></div>
+
+        {/* Main Content (Conditional Rendering) */}
+        <main className="max-w-7xl mx-auto px-4 py-12 sm:px-6 lg:px-8">
+            {renderPageContent()}
+        </main>
+        
+        {/* Footer */}
+        <footer className={`mt-20 py-8 text-center ${theme.colors.card} transition-colors duration-500`}>
+            <p className="text-sm opacity-70">
+                &copy; {new Date().getFullYear()} Math Garden. Inspired by Youth & Nature.
+            </p>
+        </footer>
+
+      </div>
+    </div>
+  );
+};
+
+export default App;
+S
